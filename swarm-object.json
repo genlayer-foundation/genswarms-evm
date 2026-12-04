@@ -1,0 +1,21 @@
+{
+  "module": "Genswarms.Evm",
+  "files": [
+    "lib/genswarms/evm.ex",
+    "lib/genswarms/evm/abi.ex",
+    "lib/genswarms/evm/address.ex",
+    "lib/genswarms/evm/chain.ex",
+    "lib/genswarms/evm/finality.ex",
+    "lib/genswarms/evm/keccak.ex",
+    "lib/genswarms/evm/key.ex",
+    "lib/genswarms/evm/key/aws_kms.ex",
+    "lib/genswarms/evm/key/local.ex",
+    "lib/genswarms/evm/rpc.ex",
+    "lib/genswarms/evm/secp256k1.ex",
+    "lib/genswarms/evm/signer.ex",
+    "lib/genswarms/evm/store.ex",
+    "lib/genswarms/evm/store/memory.ex",
+    "lib/genswarms/evm/store_conformance.ex",
+    "lib/genswarms/evm/transaction.ex"
+  ]
+}

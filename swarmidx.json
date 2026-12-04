@@ -1,0 +1,14 @@
+{
+  "registry": {
+    "scope": "genlayer-foundation"
+  },
+  "packages": [
+    {
+      "name": "genswarms-evm",
+      "dir": ".",
+      "kind": "library",
+      "description": "EVM toolkit: JSON-RPC with ordered failover, legacy EIP-155 signing, pluggable signer backends (local / AWS KMS), nonce-authority signer with a durable action-key tx ledger, finality policy",
+      "module": "Genswarms.Evm"
+    }
+  ]
+}
