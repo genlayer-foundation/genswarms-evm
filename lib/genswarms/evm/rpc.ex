@@ -13,15 +13,42 @@ defmodule Genswarms.Evm.Rpc do
   ## Ordered failover
 
   `rpc_url` is one URL, a comma-separated string of URLs, or a list of URL strings: up
-  to 4 same-chain endpoints in all. Requests go to the first. Only curl transport failures and the transient HTTP statuses
-  408/425/429/500/502/503/504 *without* a valid JSON-RPC answer move on to the next
-  endpoint. A genuine JSON-RPC `error`, a malformed response, or a non-transient HTTP
-  failure is terminal. `eth_sendRawTransaction` **never** fails over: an ambiguous
+  to 4 same-chain endpoints in all. Requests go to the first. These move on to the next
+  endpoint:
+
+    * curl transport failures;
+    * the transient HTTP statuses 408/425/429/500/502/503/504 *without* a valid JSON-RPC
+      answer;
+    * a JSON-RPC `error` that means "rate limited" (see below), whatever the HTTP status.
+      Some providers answer a rate limit with HTTP 200 and a JSON-RPC error body.
+
+  Any other JSON-RPC `error`, a malformed response, or a non-transient HTTP failure is
+  terminal. `eth_sendRawTransaction` **never** fails over or retries: an ambiguous
   broadcast is reconciled by the signer's durable ledger (same-nonce rebroadcast), not by
   sending the same bytes somewhere else.
 
+  ## Rate limits
+
+  A JSON-RPC error is a rate limit when its code is `-32005` (EIP-1474 "limit exceeded")
+  or `-32017`, or its message says "rate limit", "too many requests" or "limit exceeded"
+  (case-insensitive; messages that mention a revert or gas are never matched by text, so
+  a contract's revert reason cannot trigger it). Internally such an attempt fails with
+  `{:rate_limited, code, "rpc-N"}`, which `retryable?/1` accepts.
+
+  When the endpoint that is rate limited is the last one left (or the only one), the same
+  endpoint is retried up to `:rate_limit_retries` times (default 2), sleeping
+  `:rate_limit_backoff_ms` (default 500) and doubling before each retry. HTTP 429
+  without a JSON-RPC answer gets the same treatment.
+
+  If every attempt is rate limited, `call/4` returns the provider's answer in the usual
+  shape, `{:error, {:rpc_error, method, error}}` (or `{:transient_http, 429, "rpc-N"}`),
+  so callers that match on it keep working. Use `rate_limited?/1` to tell a rate limit
+  apart from other errors.
+
   Options: `:timeout_s` (default 120), `:user_agent` (default `"genswarms-evm"`; some
-  public RPCs reject clients without one).
+  public RPCs reject clients without one), `:rate_limit_retries` (default 2, `0`
+  disables), `:rate_limit_backoff_ms` (default 500), `:sleep` (a 1-arity function given
+  milliseconds; default `Process.sleep/1`, injectable for tests).
   """
 
   require Logger
@@ -31,6 +58,11 @@ defmodule Genswarms.Evm.Rpc do
   @transient_http_statuses [408, 425, 429, 500, 502, 503, 504]
   @status_marker "\n__GENSWARMS_HTTP_STATUS__:"
   @user_agent "genswarms-evm"
+  @rate_limit_retries 2
+  @rate_limit_backoff_ms 500
+  @rate_limit_codes [-32_005, -32_017]
+  @rate_limit_message ~r/rate[ _-]?limit|too many requests|limit exceeded/i
+  @never_text_matched ~r/revert|gas/i
 
   def call(rpc_url, method, params), do: call(rpc_url, method, params, [])
 
@@ -38,33 +70,71 @@ defmodule Genswarms.Evm.Rpc do
     body = Jason.encode!(%{jsonrpc: "2.0", id: 1, method: method, params: params})
     timeout_s = Keyword.get(opts, :timeout_s, @timeout_s)
     user_agent = Keyword.get(opts, :user_agent, @user_agent)
+    retries = Keyword.get(opts, :rate_limit_retries, @rate_limit_retries)
+    backoff_ms = Keyword.get(opts, :rate_limit_backoff_ms, @rate_limit_backoff_ms)
+    sleep = Keyword.get(opts, :sleep, &Process.sleep/1)
 
     if not (is_integer(timeout_s) and timeout_s > 0),
       do: raise(ArgumentError, ":timeout_s must be a positive integer")
 
+    if not (is_integer(retries) and retries >= 0),
+      do: raise(ArgumentError, ":rate_limit_retries must be a non-negative integer")
+
+    if not (is_integer(backoff_ms) and backoff_ms >= 0),
+      do: raise(ArgumentError, ":rate_limit_backoff_ms must be a non-negative integer")
+
+    if not is_function(sleep, 1), do: raise(ArgumentError, ":sleep must be a 1-arity function")
+
+    # eth_sendRawTransaction never retries on the same endpoint either.
+    retries = if method == "eth_sendRawTransaction", do: 0, else: retries
+    request = %{method: method, body: body, timeout_s: timeout_s, user_agent: user_agent}
     rpc_endpoints = endpoints(rpc_url)
     last_index = length(rpc_endpoints) - 1
 
     rpc_endpoints
     |> Enum.with_index(1)
     |> Enum.reduce_while({:error, {:no_rpc_endpoints, method}}, fn {url, ordinal}, _last ->
-      case attempt(url, method, body, ordinal, timeout_s, user_agent) do
+      last? = ordinal - 1 >= last_index
+
+      attempts =
+        if last?, do: {retries, backoff_ms, sleep}, else: {0, backoff_ms, sleep}
+
+      case attempt_with_retries(url, request, ordinal, attempts) do
         {:ok, result} ->
           {:halt, {:ok, result}}
 
-        {:error, reason} = error ->
-          if retryable?(reason) and method != "eth_sendRawTransaction" and
-               ordinal - 1 < last_index do
+        {:error, reason, returned} ->
+          if retryable?(reason) and method != "eth_sendRawTransaction" and not last? do
             Logger.warning(
               "[evm.rpc] #{method} failed on rpc-#{ordinal} (#{reason_class(reason)}); trying rpc-#{ordinal + 1}"
             )
 
-            {:cont, error}
+            {:cont, {:error, returned}}
           else
-            {:halt, error}
+            {:halt, {:error, returned}}
           end
       end
     end)
+  end
+
+  # One endpoint, plus bounded same-endpoint retries while it reports a rate limit.
+  defp attempt_with_retries(url, request, ordinal, {retries_left, delay_ms, sleep}) do
+    case attempt(url, request, ordinal) do
+      {:ok, _result} = ok ->
+        ok
+
+      {:error, reason, _returned} = error ->
+        if retries_left > 0 and rate_limited?(reason) do
+          Logger.warning(
+            "[evm.rpc] #{request.method} rate limited on rpc-#{ordinal} (#{reason_class(reason)}); retrying in #{delay_ms} ms"
+          )
+
+          sleep.(delay_ms)
+          attempt_with_retries(url, request, ordinal, {retries_left - 1, delay_ms * 2, sleep})
+        else
+          error
+        end
+    end
   end
 
   @doc """
@@ -118,7 +188,27 @@ defmodule Genswarms.Evm.Rpc do
   @doc false
   def retryable?({:curl_failed, _code, _ordinal}), do: true
   def retryable?({:transient_http, _status, _ordinal}), do: true
+  def retryable?({:rate_limited, _code, _ordinal}), do: true
   def retryable?(_reason), do: false
+
+  @doc """
+  True when `reason` is a rate limit: the internal `{:rate_limited, code, ordinal}`, an
+  HTTP 429 without a JSON-RPC answer, or a `{:rpc_error, method, error}` (as returned by
+  `call/4`) whose JSON-RPC error is a rate limit.
+  """
+  def rate_limited?({:rate_limited, _code, _ordinal}), do: true
+  def rate_limited?({:transient_http, 429, _ordinal}), do: true
+  def rate_limited?({:rpc_error, _method, error}) when is_map(error), do: rate_limit_error?(error)
+  def rate_limited?(_reason), do: false
+
+  defp rate_limit_error?(error) do
+    code = Map.get(error, "code")
+    message = Map.get(error, "message")
+
+    code in @rate_limit_codes or
+      (code != 3 and is_binary(message) and Regex.match?(@rate_limit_message, message) and
+         not Regex.match?(@never_text_matched, message))
+  end
 
   @doc """
   Boot check: at least `min_endpoints` endpoints, and every one reports
@@ -155,7 +245,26 @@ defmodule Genswarms.Evm.Rpc do
     :ok
   end
 
-  defp attempt(url, method, body, ordinal, timeout_s, user_agent) do
+  # {:ok, result} | {:error, reason, returned}: `reason` drives failover and retries;
+  # `returned` is what `call/4` hands back if this is the final attempt.
+  defp attempt(url, request, ordinal) do
+    case raw_attempt(url, request, ordinal) do
+      {:ok, _result} = ok ->
+        ok
+
+      {:error, {:rpc_error, _method, error} = reason} ->
+        if rate_limit_error?(error),
+          do: {:error, {:rate_limited, Map.get(error, "code"), "rpc-#{ordinal}"}, reason},
+          else: {:error, reason, reason}
+
+      {:error, reason} ->
+        {:error, reason, reason}
+    end
+  end
+
+  defp raw_attempt(url, request, ordinal) do
+    %{method: method, body: body, timeout_s: timeout_s, user_agent: user_agent} = request
+
     with_url_config(url, fn config_path ->
       args = [
         "--config",
@@ -263,6 +372,7 @@ defmodule Genswarms.Evm.Rpc do
 
   defp reason_class({:curl_failed, _, _}), do: "transport"
   defp reason_class({:transient_http, status, _}), do: "http-#{status}"
+  defp reason_class({:rate_limited, code, _}), do: "rate-limited, code #{inspect(code)}"
 
   def call!(rpc_url, method, params), do: call!(rpc_url, method, params, [])
 
