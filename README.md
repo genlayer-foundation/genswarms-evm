@@ -6,6 +6,9 @@ twice**.
 
 - JSON-RPC over `curl` with ordered failover across up to 4 same-chain endpoints
   (`eth_sendRawTransaction` never fails over; errors are scrubbed of URLs and keys).
+  Rate limits fail over too, including providers that answer them with HTTP 200 and a
+  JSON-RPC error (codes `-32005`/`-32017` or a "rate limit" message); the last endpoint
+  gets a short bounded retry (`:rate_limit_retries`, default 2, with backoff).
 - Legacy EIP-155 signing (RFC 6979 secp256k1 via OTP `:crypto`, pure-Elixir Keccak-256),
   ABI helpers (`ex_abi`), EIP-55 addresses.
 - Pluggable signer backends behind `Genswarms.Evm.Key`: `Local` (dev) and `AwsKms`
