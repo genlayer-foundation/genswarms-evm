@@ -56,7 +56,7 @@ chain = Genswarms.Evm.Chain.new(rpc: rpc_urls, chain_id: 8453, signer: signer, v
 
 | Module | Functions |
 |---|---|
-| `Genswarms.Evm.Rpc` | `call/3,4`, `call!/3,4`, `endpoints/1`, `verify_endpoints!/3`, `chain_id/1`, `gas_price/1`, `nonce/2`, `block_number/1`, `finalized_block_number/1`, `balance/2`, `estimate_gas/2`, `eth_call/4`, `call_tx/3`, `eth_call_as/4`, `code/2`, `send_raw/2`, `receipt/2`, `get_logs/2`, `hex_to_int/1`, `int_to_hex/1` |
+| `Genswarms.Evm.Rpc` | `call/3,4`, `call!/3,4`, `endpoints/1`, `verify_endpoints!/3`, `chain_id/1`, `gas_price/1`, `nonce/2`, `nonce_at/3`, `block_with_txs/2`, `block_number/1`, `finalized_block_number/1`, `balance/2`, `estimate_gas/2`, `eth_call/4`, `call_tx/3`, `eth_call_as/4`, `code/2`, `send_raw/2`, `receipt/2`, `get_logs/2`, `hex_to_int/1`, `int_to_hex/1` |
 | `Genswarms.Evm.Transaction` | `sign_legacy/2`, `sign_legacy_with/2`, `legacy_digest/1`, `encode_signed_legacy/2` |
 | `Genswarms.Evm.Key` (behaviour) | callbacks `address/1`, `sign_digest/2`; `load/1` |
 | `Genswarms.Evm.Key.Local` / `.AwsKms` | backends |
@@ -86,7 +86,16 @@ private key (`Inspect` shows only the address).
 3. **Replay after restart.** On start the signer reloads pending rows and seeds its
    nonce from `max(chain pending nonce, ledger max + 1)`.
 4. **Stuck tx.** The sweep rebroadcasts a pending tx at the same nonce with gas price
-   +15% after `stuck_after_ms`; "nonce too low" triggers reconcile and one resubmit.
+   +15% after `stuck_after_ms`, as long as the nonce is free.
+   **Nonce taken by another program.** If a pending action's nonce is spent, the signer
+   finds the transaction that holds it (`Genswarms.Evm.SpentNonce`). Ours (same hash, or
+   same target, data and value): adopted. Somebody else's: the row is failed and the
+   action takes a fresh nonce, at once on submit or on the caller's next submit after a
+   sweep. No clear answer (rate limit, pruned state): nothing is re-sent, the row stays
+   pending, `submit/3` returns `{:error, {:nonce_unresolved, nonce, why}}` if it was the
+   one to notice, and an error is logged. The endpoint must serve
+   `eth_getTransactionCount` back to the block that used the nonce. Under `:receipt` one
+   block is proof enough; `:finalized` waits until the other transaction is final.
 5. **Reorgs.** Under a `:finalized` policy a tx is terminal only once its block is at
    or below the finalized head; if an unfinalized receipt disappears the sweep
    rebroadcasts at the original nonce. Under `:receipt` a reorged-out mined tx is not

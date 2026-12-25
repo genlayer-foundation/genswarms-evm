@@ -10,6 +10,10 @@
   or retries. Exhausted retries return the usual `{:rpc_error, method, error}`;
   `Rpc.rate_limited?/1` tells a rate limit apart.
 
+- Signer: an action whose nonce another program used no longer stays stuck. The signer
+  reads from the chain which transaction holds the nonce, and only frees the action when
+  it is somebody else's; without proof it re-sends nothing and logs an error.
+  `Genswarms.Evm.SpentNonce`, `Rpc.nonce_at/3`, `Rpc.block_with_txs/2`.
 - JSON-RPC over curl with ordered failover, URL scrubbing, endpoint verification.
   `rpc:` takes one URL, a comma-separated string, or a list of URLs.
 - Legacy EIP-155 signing, Keccak-256, secp256k1 (RFC 6979), ABI and EIP-55 helpers.

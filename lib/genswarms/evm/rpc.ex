@@ -390,6 +390,16 @@ defmodule Genswarms.Evm.Rpc do
   def nonce(rpc, addr),
     do: call!(rpc, "eth_getTransactionCount", [addr, "pending"]) |> hex_to_int()
 
+  @doc "Transactions `addr` has mined up to and including `block`. Raises if unknown."
+  def nonce_at(rpc, addr, block) when is_integer(block),
+    do: call!(rpc, "eth_getTransactionCount", [addr, block_param(block)]) |> hex_to_int()
+
+  @doc "The block with its full transactions. Raises if the endpoint does not have it."
+  def block_with_txs(rpc, number) when is_integer(number) and number >= 0 do
+    %{"transactions" => _} =
+      call!(rpc, "eth_getBlockByNumber", [int_to_hex(number), true])
+  end
+
   def block_timestamp(rpc) do
     call!(rpc, "eth_getBlockByNumber", ["latest", false])["timestamp"] |> hex_to_int()
   end
