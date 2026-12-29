@@ -26,9 +26,14 @@ defmodule Genswarms.Evm.Signer do
       `Genswarms.Evm.Store`). Under `finality: :receipt` a mined tx that a reorg later
       drops is **not** re-driven by the signer: recovery relies on the network
       re-including the original raw tx — use `:finalized` where that matters.
-    * **Nonce drift.** If the node answers "nonce too low" (an out-of-band tx used the
-      nonce), the row is failed, `next_nonce` is reconciled from chain, and the action
-      is re-submitted once at the fresh nonce.
+    * **Nonce taken by another program.** When a pending action's nonce is already spent
+      ("nonce too low" on submit, or found by the sweep), the signer reads from the chain
+      which transaction holds it (`Genswarms.Evm.SpentNonce`). If it is ours (same hash, or
+      the same target, data and value, e.g. an earlier gas bump), that transaction is
+      adopted. Only if it is somebody else's is the row failed, so the action can take a
+      fresh nonce: at once on submit, on the caller's next submit after a sweep. If the
+      chain does not give a clear answer, the row stays pending, nothing is re-sent, and
+      an error is logged on every sweep until it does.
 
   ## Options
 
@@ -47,13 +52,15 @@ defmodule Genswarms.Evm.Signer do
   use GenServer
   require Logger
 
-  alias Genswarms.Evm.{Finality, Key, Rpc, Transaction}
+  alias Genswarms.Evm.{Finality, Key, Rpc, SpentNonce, Transaction}
 
   @default_stuck_after_ms 45_000
   @default_sweep_ms 15_000
   # Legacy replacement must clear the node's ~10% underpriced floor — use 15%.
   @bump_num 115
   @bump_den 100
+  # Finding who holds a spent nonce takes a few dozen reads inside the signer.
+  @call_timeout_ms 60_000
 
   # ── lifecycle ────────────────────────────────────────────────────────────────
   def start_link(opts) do
@@ -127,7 +134,7 @@ defmodule Genswarms.Evm.Signer do
   `{:error, reason}`. On an error the caller's op stays where it is and retries later.
   """
   def submit(signer, action_key, params) when is_binary(action_key),
-    do: GenServer.call(signer, {:submit, action_key, params})
+    do: GenServer.call(signer, {:submit, action_key, params}, @call_timeout_ms)
 
   @doc "The receipt for `action_key` landed successfully: mark `mined`, drop from pending."
   def notify_mined(signer, action_key),
@@ -138,10 +145,11 @@ defmodule Genswarms.Evm.Signer do
     do: GenServer.cast(signer, {:terminal, action_key, "failed"})
 
   @doc "Known `{:ok, hash, nonce}` for a pending/mined action, else `:none` (no side effects)."
-  def known_tx(signer, action_key), do: GenServer.call(signer, {:known_tx, action_key})
+  def known_tx(signer, action_key),
+    do: GenServer.call(signer, {:known_tx, action_key}, @call_timeout_ms)
 
   @doc "Force a stuck-tx sweep now."
-  def sweep_now(signer), do: GenServer.call(signer, :sweep_now)
+  def sweep_now(signer), do: GenServer.call(signer, :sweep_now, @call_timeout_ms)
 
   @doc "Current next nonce."
   def next_nonce(signer), do: GenServer.call(signer, :next_nonce)
@@ -231,28 +239,16 @@ defmodule Genswarms.Evm.Signer do
               {:reply, {:ok, hash, nonce}, state}
 
             {:error, reason} ->
-              cond do
-                nonce_too_low?(reason) and not retried? ->
-                  Logger.warning(
-                    "[evm.signer] send_raw #{action_key} nonce=#{nonce} too low — " <>
-                      "reconciling from chain and resubmitting once"
-                  )
+              if nonce_too_low?(reason) do
+                nonce_taken(meta, params, reason, state, retried?)
+              else
+                state = if nonce_error?(reason), do: reconcile_nonce(state), else: state
 
-                  state = action_key |> terminal("failed", state) |> reconcile_nonce()
-                  do_submit(action_key, params, state, true)
+                Logger.warning(
+                  "[evm.signer] send_raw #{action_key} nonce=#{nonce} failed: #{inspect(reason)}"
+                )
 
-                nonce_too_low?(reason) ->
-                  state = action_key |> terminal("failed", state) |> reconcile_nonce()
-                  {:reply, {:error, reason}, state}
-
-                true ->
-                  state = if nonce_error?(reason), do: reconcile_nonce(state), else: state
-
-                  Logger.warning(
-                    "[evm.signer] send_raw #{action_key} nonce=#{nonce} failed: #{inspect(reason)}"
-                  )
-
-                  {:reply, {:error, reason}, state}
+                {:reply, {:error, reason}, state}
               end
           end
 
@@ -267,6 +263,28 @@ defmodule Genswarms.Evm.Signer do
       _ ->
         Logger.warning("[evm.signer] signing unavailable for #{state.sender}")
         {:reply, {:error, :signing_unavailable}, state}
+    end
+  end
+
+  # The node says the nonce is spent. A fresh nonce only once the chain shows that another
+  # program's tx holds this one; the refused send may itself have got through.
+  defp nonce_taken(meta, params, reason, state, retried?) do
+    case settle_spent(meta, state) do
+      {:ours, hash, state} ->
+        {:reply, {:ok, hash, meta.nonce}, state}
+
+      {:freed, state} when retried? ->
+        {:reply, {:error, reason}, state}
+
+      {:freed, state} ->
+        do_submit(meta.action_key, params, state, true)
+
+      {:unclear, why, state} ->
+        {:reply, {:error, {:nonce_unresolved, meta.nonce, why}}, reconcile_nonce(state)}
+
+      :unspent ->
+        # The endpoints disagree: leave the row to the sweep.
+        {:reply, {:error, {:nonce_unresolved, meta.nonce, :unspent}}, reconcile_nonce(state)}
     end
   end
 
@@ -339,7 +357,7 @@ defmodule Genswarms.Evm.Signer do
     case state.rpc_mod.receipt(state.rpc, meta.hash) do
       nil ->
         if now_ms() - meta.broadcast_at >= state.stuck_after_ms,
-          do: rebroadcast(action_key, meta, state),
+          do: recover(action_key, meta, state),
           else: state
 
       %{"status" => "0x1"} = receipt ->
@@ -352,6 +370,89 @@ defmodule Genswarms.Evm.Signer do
           do: terminal(action_key, "failed", state),
           else: state
     end
+  end
+
+  # No receipt for the latest hash. Re-broadcast only while the nonce is free.
+  defp recover(action_key, meta, state) do
+    case settle_spent(meta, state) do
+      :unspent -> rebroadcast(action_key, meta, state)
+      {:ours, _hash, state} -> state
+      {:freed, state} -> state
+      {:unclear, _why, state} -> state
+    end
+  end
+
+  # Who holds this pending action's nonce?
+  #   :unspent              nobody yet
+  #   {:ours, hash, state}  our tx; its hash is recorded, its receipt decides the rest
+  #   {:freed, state}       another program's tx, so ours can never mine: row failed
+  #   {:unclear, why, state} no proof either way: row untouched, reported
+  defp settle_spent(meta, state) do
+    case SpentNonce.find(state.rpc_mod, state.rpc, state.sender, meta.nonce) do
+      :unspent ->
+        :unspent
+
+      {:ok, holder} ->
+        cond do
+          ours?(holder, meta) ->
+            {:ours, holder.hash, adopt(meta, holder.hash, state)}
+
+          not holder_settled?(holder, state) ->
+            unclear(meta, {:holder_not_finalized, holder.hash}, state)
+
+          true ->
+            Logger.warning(
+              "[evm.signer] #{meta.action_key} nonce=#{meta.nonce} was used by another " <>
+                "program's tx #{holder.hash}; ours never mined, the action may take a new nonce"
+            )
+
+            {:freed, meta.action_key |> terminal("failed", state) |> reconcile_nonce()}
+        end
+
+      {:error, why} ->
+        unclear(meta, why, state)
+    end
+  end
+
+  defp unclear(meta, why, state) do
+    Logger.error(
+      "[evm.signer] #{meta.action_key} nonce=#{meta.nonce}: cannot establish which tx used " <>
+        "the nonce (#{inspect(why)}); not re-sending, will check again"
+    )
+
+    {:unclear, why, state}
+  end
+
+  defp ours?(%{hash: hash, tx: tx}, meta) do
+    down(hash) == down(meta.hash) or
+      (down(tx["to"]) == down(to_db(meta.to)) and
+         down(tx["input"] || tx["data"]) == hexdata(meta.data) and
+         Rpc.hex_to_int(tx["value"]) == meta.value)
+  end
+
+  # Under :finalized a reorg could still drop the other tx and let ours mine.
+  defp holder_settled?(_holder, %{finality: :receipt}), do: true
+
+  defp holder_settled?(holder, state) do
+    holder.block <= state.rpc_mod.finalized_block_number(state.rpc)
+  rescue
+    _ -> false
+  end
+
+  defp adopt(%{hash: hash}, hash, state), do: state
+
+  defp adopt(meta, hash, state) do
+    Logger.info("[evm.signer] #{meta.action_key} nonce=#{meta.nonce} mined as #{hash}")
+
+    state.store_mod.bump_tx(
+      state.scope.chain_id,
+      state.scope.sender,
+      meta.action_key,
+      meta.gas_price,
+      hash
+    )
+
+    %{state | pending: Map.put(state.pending, meta.action_key, %{meta | hash: hash})}
   end
 
   defp terminal(action_key, status, state) do
@@ -383,8 +484,7 @@ defmodule Genswarms.Evm.Signer do
             %{state | pending: Map.put(state.pending, action_key, new_meta)}
 
           {:error, reason} ->
-            # "nonce too low" / "already known" => the original (or a prior bump) mined;
-            # the next sweep confirms it via receipt.
+            # The next sweep checks the receipt and who holds the nonce.
             Logger.warning("[evm.signer] rebroadcast #{action_key} failed: #{inspect(reason)}")
             state
         end
@@ -454,6 +554,9 @@ defmodule Genswarms.Evm.Signer do
 
   defp nonce_too_low?(reason),
     do: reason |> inspect() |> String.downcase() |> String.contains?("nonce too low")
+
+  defp down(nil), do: nil
+  defp down(hex) when is_binary(hex), do: String.downcase(hex)
 
   defp to_db(:create), do: nil
   defp to_db(<<_::binary-size(20)>> = bin), do: "0x" <> Base.encode16(bin, case: :lower)

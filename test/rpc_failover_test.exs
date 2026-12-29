@@ -3,13 +3,16 @@
 #   mix test test/rpc_failover_test.exs
 
 defmodule Genswarms.Evm.RpcFailoverTest.Server do
-  def start(status, body) do
+  def start(status, body), do: start_sequence([{status, body}])
+
+  # Answers with each {status, body} in turn; the last one repeats.
+  def start_sequence([_ | _] = responses) do
     {:ok, listener} =
       :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
 
     {:ok, port} = :inet.port(listener)
     {:ok, requests} = Agent.start_link(fn -> [] end)
-    spawn(fn -> accept_loop(listener, requests, status, body) end)
+    spawn(fn -> accept_loop(listener, requests, responses) end)
 
     %{listener: listener, requests: requests, url: "http://127.0.0.1:#{port}"}
   end
@@ -35,14 +38,14 @@ defmodule Genswarms.Evm.RpcFailoverTest.Server do
     "http://127.0.0.1:#{port}"
   end
 
-  defp accept_loop(listener, requests, status, body) do
+  defp accept_loop(listener, requests, [{status, body} | rest] = responses) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
         {headers, req_body} = read_request(socket, "")
         request = req_body |> Jason.decode!() |> Map.put("__headers", headers)
         Agent.update(requests, &[request | &1])
         send_response(socket, status, body)
-        accept_loop(listener, requests, status, body)
+        accept_loop(listener, requests, if(rest == [], do: responses, else: rest))
 
       {:error, _closed} ->
         :ok
@@ -192,6 +195,151 @@ defmodule Genswarms.Evm.RpcFailoverTest do
              Rpc.call("#{primary.url},#{secondary.url}", "eth_call", [])
 
     assert Server.requests(secondary) == []
+  end
+
+  @conduit_message "Rate Limit Exceeded. Please get an api key to increase your rate limit."
+
+  defp no_sleep, do: [sleep: fn ms -> send(self(), {:slept, ms}) end]
+
+  defp start_sequence(responses) do
+    server = Server.start_sequence(responses)
+    on_exit(fn -> Server.stop(server) end)
+    server
+  end
+
+  test "a rate-limit JSON-RPC error under HTTP 200 fails over to the next endpoint" do
+    for {code, message} <- [
+          {-32_017, @conduit_message},
+          {-32_005, "limit exceeded"},
+          {-32_000, "Too Many Requests"},
+          {-32_603, "daily request RATE LIMIT reached"},
+          {nil, "rate-limit exceeded"}
+        ] do
+      error = %{message: message}
+      error = if code, do: Map.put(error, :code, code), else: error
+      primary = start_server(200, Jason.encode!(%{jsonrpc: "2.0", id: 1, error: error}))
+      secondary = start_server(200, result("0xa4b1"))
+
+      assert {:ok, "0xa4b1"} =
+               Rpc.call([primary.url, secondary.url], "eth_estimateGas", [], no_sleep())
+
+      assert length(Server.requests(primary)) == 1
+      assert length(Server.requests(secondary)) == 1
+      refute_received {:slept, _}
+    end
+  end
+
+  test "rate limits are classified as retryable; other JSON-RPC errors are not" do
+    assert Rpc.retryable?({:rate_limited, -32_017, "rpc-1"})
+    assert Rpc.rate_limited?({:rate_limited, -32_005, "rpc-2"})
+    assert Rpc.rate_limited?({:transient_http, 429, "rpc-1"})
+    assert Rpc.rate_limited?({:rpc_error, "eth_call", %{"code" => -32_017, "message" => "x"}})
+
+    for error <- [
+          %{"code" => 3, "message" => "execution reverted: rate limit exceeded"},
+          %{"code" => -32_000, "message" => "execution reverted: too many requests"},
+          %{"code" => -32_000, "message" => "gas limit exceeded"},
+          %{"code" => -32_000, "message" => "nonce too low"},
+          %{"code" => -32_602, "message" => "invalid params"}
+        ] do
+      refute Rpc.rate_limited?({:rpc_error, "eth_call", error}), inspect(error)
+    end
+
+    refute Rpc.retryable?({:rpc_error, "eth_call", %{"code" => -32_017}})
+    refute Rpc.rate_limited?({:transient_http, 503, "rpc-1"})
+  end
+
+  test "a revert whose reason mentions a rate limit stays terminal" do
+    primary = start_server(200, rpc_error(3, "execution reverted: rate limit exceeded"))
+    secondary = start_server(200, result("0xunexpected"))
+
+    assert {:error, {:rpc_error, "eth_call", %{"code" => 3}}} =
+             Rpc.call([primary.url, secondary.url], "eth_call", [], no_sleep())
+
+    assert Server.requests(secondary) == []
+    refute_received {:slept, _}
+  end
+
+  test "the last endpoint is retried with backoff while rate limited, then succeeds" do
+    limited = {200, rpc_error(-32_017, @conduit_message)}
+    only = start_sequence([limited, limited, {200, result("0x10")}])
+
+    assert {:ok, "0x10"} = Rpc.call(only.url, "eth_blockNumber", [], no_sleep())
+    assert length(Server.requests(only)) == 3
+    assert_received {:slept, 500}
+    assert_received {:slept, 1000}
+  end
+
+  test "rate-limit retries happen only on the last endpoint, after failover" do
+    primary = start_server(200, rpc_error(-32_017, @conduit_message))
+    secondary = start_sequence([{429, "slow down"}, {200, result("0x1")}])
+
+    assert {:ok, "0x1"} =
+             Rpc.call([primary.url, secondary.url], "eth_call", [], no_sleep())
+
+    assert length(Server.requests(primary)) == 1
+    assert length(Server.requests(secondary)) == 2
+    assert_received {:slept, 500}
+    refute_received {:slept, _}
+  end
+
+  test "exhausted rate-limit retries return the usual rpc_error shape" do
+    only = start_server(200, rpc_error(-32_017, @conduit_message))
+
+    assert {:error, {:rpc_error, "eth_call", %{"code" => -32_017}} = reason} =
+             Rpc.call(only.url, "eth_call", [],
+               rate_limit_retries: 1,
+               rate_limit_backoff_ms: 7,
+               sleep: fn ms -> send(self(), {:slept, ms}) end
+             )
+
+    assert Rpc.rate_limited?(reason)
+    assert length(Server.requests(only)) == 2
+    assert_received {:slept, 7}
+    refute_received {:slept, _}
+  end
+
+  test "rate-limit retries can be disabled" do
+    only = start_server(429, "slow down")
+
+    assert {:error, {:transient_http, 429, "rpc-1"}} =
+             Rpc.call(only.url, "eth_chainId", [], [rate_limit_retries: 0] ++ no_sleep())
+
+    assert length(Server.requests(only)) == 1
+    refute_received {:slept, _}
+  end
+
+  test "a rate-limited sendRaw neither fails over nor retries" do
+    primary = start_server(200, rpc_error(-32_017, @conduit_message))
+    secondary = start_server(200, result("0xsecond-broadcast"))
+
+    assert {:error, {:rpc_error, "eth_sendRawTransaction", %{"code" => -32_017}}} =
+             Rpc.call(
+               [primary.url, secondary.url],
+               "eth_sendRawTransaction",
+               ["0xdeadbeef"],
+               no_sleep()
+             )
+
+    only = start_server(200, rpc_error(-32_017, @conduit_message))
+
+    assert {:error, _} =
+             Rpc.call(only.url, "eth_sendRawTransaction", ["0xdeadbeef"], no_sleep())
+
+    assert length(Server.requests(primary)) == 1
+    assert Server.requests(secondary) == []
+    assert length(Server.requests(only)) == 1
+    refute_received {:slept, _}
+  end
+
+  test "rate-limit options are validated" do
+    assert_raise ArgumentError, ~r/rate_limit_retries/, fn ->
+      Rpc.call("http://127.0.0.1:1", "eth_chainId", [], rate_limit_retries: -1)
+    end
+
+    assert_raise ArgumentError, ~r/sleep/, fn ->
+      Rpc.call("http://127.0.0.1:1", "eth_chainId", [], sleep: :nope)
+    end
   end
 
   test "malformed and incomplete successful responses are terminal" do

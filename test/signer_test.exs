@@ -137,6 +137,7 @@ defmodule Genswarms.Evm.SignerTest do
     defp healed_submit do
       s = start_signer()
       FakeRpc.set_chain_nonce(9)
+      for n <- 0..8, do: FakeRpc.mine(n)
       FakeRpc.fail_next(%{"message" => "nonce too low"})
       assert {:ok, _hash, healed_nonce} = Signer.submit(s, "x:1", params())
       {s, healed_nonce}
@@ -171,6 +172,7 @@ defmodule Genswarms.Evm.SignerTest do
     defp persistent_nonce_too_low do
       s = start_signer()
       FakeRpc.set_chain_nonce([9, 10])
+      for n <- 0..9, do: FakeRpc.mine(n)
       FakeRpc.fail_next(%{"message" => "nonce too low"}, 2)
       assert {:error, _} = Signer.submit(s, "x:1", params())
       s

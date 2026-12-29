@@ -13,6 +13,9 @@ defmodule Genswarms.Evm.Test.FakeRpc do
     receipt_raises: false,
     finalized_head: 0,
     latest: 0,
+    mined: [],
+    lookup_raises: 0,
+    before_fail: nil,
     estimate: {:ok, 100_000}
   }
 
@@ -42,6 +45,59 @@ defmodule Genswarms.Evm.Test.FakeRpc do
   def set_receipt_raises(v), do: Agent.update(@name, &Map.put(&1, :receipt_raises, v))
   def set_gas_raises(v), do: Agent.update(@name, &Map.put(&1, :gas_raises, v))
 
+  # Mine a tx in a new block: `tx` is a raw the fake accepted or refused (FakeTx shape), or
+  # a map of overrides for somebody else's tx. The sender is always the wallet under test.
+  def mine(nonce, tx \\ %{}) do
+    Agent.update(@name, fn s ->
+      block = s.latest + 1
+
+      tx =
+        Map.merge(
+          %{
+            "hash" => "0xf0e1" <> Integer.to_string(nonce, 16),
+            "from" => "0xbot",
+            "nonce" => "0x" <> Integer.to_string(nonce, 16),
+            "to" => "0xother",
+            "input" => "0x",
+            "value" => "0x0",
+            "block" => block
+          },
+          tx
+        )
+
+      %{s | latest: block, mined: [tx | s.mined]}
+    end)
+  end
+
+  def advance(blocks), do: Agent.update(@name, &%{&1 | latest: &1.latest + blocks})
+
+  # The next `n` nonce lookups fail, as under a rate limit (`:always` until reset to 0).
+  def set_lookup_raises(n), do: Agent.update(@name, &%{&1 | lookup_raises: n})
+
+  # Runs with the raw tx when `fail_next` refuses it: what happened behind the refusal.
+  def on_refusal(fun), do: Agent.update(@name, &%{&1 | before_fail: fun})
+
+  def nonce_at(_rpc, addr, block) do
+    s = Agent.get_and_update(@name, fn s -> {s, spend_raise(s)} end)
+    if s.lookup_raises != 0, do: raise("rate limited")
+    if block > s.latest, do: raise("header not found")
+
+    s.mined
+    |> Enum.filter(&(&1["block"] <= block and &1["from"] == String.downcase(addr)))
+    |> Enum.map(&(String.to_integer(String.trim_leading(&1["nonce"], "0x"), 16) + 1))
+    |> Enum.max(fn -> 0 end)
+  end
+
+  def block_with_txs(_rpc, number),
+    do: %{
+      "transactions" => Agent.get(@name, & &1.mined) |> Enum.filter(&(&1["block"] == number))
+    }
+
+  defp spend_raise(%{lookup_raises: n} = s) when is_integer(n) and n > 0,
+    do: %{s | lookup_raises: n - 1}
+
+  defp spend_raise(s), do: s
+
   def sends, do: Agent.get(@name, & &1.sends) |> Enum.reverse()
 
   def nonce(_rpc, _addr) do
@@ -70,6 +126,9 @@ defmodule Genswarms.Evm.Test.FakeRpc do
   def block_number(_rpc), do: Agent.get(@name, & &1.latest)
 
   def send_raw(_rpc, raw) do
+    s = Agent.get(@name, & &1)
+    if s.fail_next && s.before_fail, do: s.before_fail.(raw)
+
     Agent.get_and_update(@name, fn s ->
       case s.fail_next do
         nil -> {{:ok, raw}, %{s | sends: [raw | s.sends]}}
